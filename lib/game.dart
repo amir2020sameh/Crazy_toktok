@@ -1,0 +1,1042 @@
+import 'dart:math';
+import 'package:flutter/material.dart';
+import 'citymap.dart';
+import 'models.dart';
+
+export 'citymap.dart';
+
+// ثوابت الطريق (Pseudo-3D)
+const double segLen = 200; // طول القطعة
+const double roadW = 1000; // نص عرض الطريق
+const double camH = 1000; // ارتفاع الكاميرا
+const double camDepth = 0.84; // عمق الكاميرا
+const int drawDist = 150; // عدد القطع المرسومة
+const double playerOffsetZ = 1050; // مكان التوكتوك قدام الكاميرا
+const double baseMax = 9000; // أقصى سرعة أساسية
+
+// المفارق: اللفة 90 درجة بتتعمل كمنحنى حاد
+const int cornerSegs = 32;
+const double cornerC0 = 4.0;
+
+double cornerCurve(int k) {
+  if (k < 0 || k >= cornerSegs) return 0;
+  final up = min(1.0, (k + 1) / 3.0);
+  final down = min(1.0, (cornerSegs - k) / 6.0);
+  return cornerC0 * min(up, down);
+}
+
+// أنواع المواصلات
+const List<String> kindSprite = ['sedan', 'microbus', 'bus', 'pickup', 'taxi', 'tuk'];
+const List<double> kindWidth = [0.50, 0.56, 0.68, 0.54, 0.50, 0.42];
+const List<double> _kindMinSp = [0.22, 0.30, 0.15, 0.20, 0.25, 0.14];
+const List<double> _kindMaxSp = [0.48, 0.52, 0.27, 0.38, 0.48, 0.28];
+
+enum PropKind { building, palm, tree, stall, minaret, lamp, house }
+
+class Prop {
+  final double z, x, w, h;
+  final PropKind kind;
+  final Color color, color2;
+  final int seed;
+  Prop({
+    required this.z,
+    required this.x,
+    required this.w,
+    required this.h,
+    required this.kind,
+    required this.color,
+    required this.color2,
+    required this.seed,
+  });
+}
+
+class Car {
+  double z;
+  double x;
+  double targetX;
+  final double speed;
+  final int kind; // 0 ملاكي، 1 ميكروباص، 2 أتوبيس، 3 ربع نقل، 4 تاكسي، 5 توكتوك
+  final Color color;
+  final int driverIdx;
+  double laneTimer;
+  bool passed = false;
+
+  Car({
+    required this.z,
+    required this.x,
+    required this.speed,
+    required this.kind,
+    required this.color,
+    required this.driverIdx,
+    required this.laneTimer,
+  }) : targetX = x;
+
+  bool get weaves => kind == 1 || kind == 4 || kind == 5;
+  double get width => kindWidth[kind];
+}
+
+/// مكان الزبون أو الوجهة على الخريطة
+class Spot {
+  final int edgeId;
+  final double frac; // مكانه على الشارع (0..1)
+  final double side; // +1 يمين، -1 شمال (بالنسبة لاتجاه الشارع الأصلي)
+  final bool pickup;
+  final Color color, shirt;
+  final bool female;
+  bool missed = false;
+  Spot({
+    required this.edgeId,
+    required this.frac,
+    required this.side,
+    required this.pickup,
+    required this.color,
+    required this.shirt,
+    this.female = false,
+  });
+}
+
+/// الشكل اللي بيتحط على الشاشة (حسب اتجاه سواقتك)
+class SpotView {
+  final double z, x, figX;
+  final bool pickup;
+  final Color color, shirt;
+  const SpotView({
+    required this.z,
+    required this.x,
+    required this.figX,
+    required this.pickup,
+    required this.color,
+    required this.shirt,
+  });
+}
+
+/// جزء من الطريق = شارع واحد من الخريطة
+class Piece {
+  final double z0, z1;
+  final Edge edge;
+  final bool forward;
+  final int heading;
+  final int cornerSide; // اللفة اللي دخلنا بيها الشارع (-1 شمال، 0 مستقيم، 1 يمين)
+  const Piece({
+    required this.z0,
+    required this.z1,
+    required this.edge,
+    required this.forward,
+    required this.heading,
+    required this.cornerSide,
+  });
+  int get startNode => forward ? edge.a : edge.b;
+  int get endNode => forward ? edge.b : edge.a;
+}
+
+/// مفرق في آخر الشارع
+class Junction {
+  final double zJ;
+  final int node;
+  final int heading;
+  final List<int> avail; // الاتجاهات المتاحة (-1 شمال، 0 مستقيم، 1 يمين)
+  int plannedSide;
+  Junction(this.zJ, this.node, this.heading, this.avail, this.plannedSide);
+  List<int> get alts => avail.where((s) => s != plannedSide).toList();
+}
+
+const List<Color> _sedanColors = [
+  Color(0xFFB71C1C),
+  Color(0xFF1565C0),
+  Color(0xFF9E9E9E),
+  Color(0xFF2E7D32),
+  Color(0xFFEEEEEE),
+  Color(0xFF6D4C41),
+  Color(0xFF263238),
+];
+const List<Color> _busColors = [Color(0xFF1E5FB8), Color(0xFFC62828), Color(0xFF2E7D32), Color(0xFFEF6C00)];
+const List<Color> _pickupColors = [
+  Color(0xFFEEEEEE),
+  Color(0xFF2E7D32),
+  Color(0xFF1565C0),
+  Color(0xFFC62828),
+  Color(0xFFFFC107),
+];
+const List<Color> _shirts = [
+  Color(0xFF1E88E5),
+  Color(0xFFE53935),
+  Color(0xFF8E24AA),
+  Color(0xFF43A047),
+  Color(0xFFFB8C00),
+];
+const List<Color> _palette = [
+  Color(0xFFE0C9A6),
+  Color(0xFFD7CCC8),
+  Color(0xFFFFCC80),
+  Color(0xFFB0BEC5),
+  Color(0xFFF8BBD0),
+  Color(0xFFC5E1A5),
+  Color(0xFFFFF59D),
+];
+
+class _Line {
+  double delay;
+  final String text;
+  final bool driver;
+  final bool female;
+  _Line(this.delay, this.text, this.driver, this.female);
+}
+
+const List<String> _driverBoard = [
+  'اركب يا فندم',
+  'اتفضل يا باشا',
+  'اركب يا أستاذ',
+  'نورتنا يا فندم',
+  'اتفضل اركب يا بيه',
+];
+const List<String> _driverTrip = [
+  'رحلة سعيدة يا فندم',
+  'مشوار حلو إن شاء الله',
+  'ربنا يسهلها يا باشا',
+  'رحلة سعيدة، أنا معاك',
+];
+const List<String> _paxThanks = [
+  'شكراً إنك وصلتني، خد الفلوس',
+  'تسلم يا أسطى! اتفضل الأجرة',
+  'متشكر أوي، خد الفلوس والباقي بقشيش',
+  'الله يخليك، وصلتني بالسلامة. خد الفلوس',
+];
+const List<String> _driverBye = [
+  'مع السلامة يا فندم',
+  'في رعاية الله',
+  'تشرف يا باشا',
+];
+
+class Game {
+  final Driver driver;
+  final Color tukColor;
+  final Random rnd = Random();
+  final CityMap map = theCity;
+
+  final List<Piece> route = [];
+  final List<Junction> junctions = [];
+
+  double pos = 0; // مكان الكاميرا على الطريق
+  double speed = 0;
+  double playerX = 0; // -1 يسار الطريق .. +1 يمين الطريق
+  double steer = 0;
+  double lean = 0;
+  double clock = 0;
+  double skyShift = 0;
+  double time = 120;
+  final bool open; // وضع مفتوح من غير وقت
+  int money = 0;
+  int trips = 0;
+  int nearMisses = 0;
+  bool over = false;
+  bool hasPassenger = false;
+  Spot? target;
+  SpotView? targetView;
+  double tripDist = 0;
+  double tripGrid = 0;
+  double tipTime = 0;
+  String? message;
+  double messageTimer = 0;
+  double invuln = 0;
+  double shake = 0;
+  double nextPropZ = 0;
+  double rpm = 0.15;
+  bool paxFemale = false;
+  String? speechText;
+  bool speechDriver = true;
+  double speechTimer = 0;
+  final List<_Line> _lines = [];
+  double hornCd = 0, sirenCd = 0, nearCd = 0, trafficHornCd = 3, guideCd = 0;
+
+  // التوجيه
+  int guideSide = 0; // -1 شمال، 0 مستقيم، 1 يمين
+  bool guideAhead = false; // الهدف قدامك على نفس الشارع
+  double guideDist = 0; // متر
+
+  final List<Prop> props = [];
+  final List<Car> cars = [];
+
+  VoidCallback? onCrash;
+  VoidCallback? onScore;
+  VoidCallback? onPickup;
+  VoidCallback? onNearMiss;
+  VoidCallback? onHorn;
+  VoidCallback? onTurn;
+  void Function(String text, bool driver, bool female)? onSpeak;
+  void Function(int kind)? onTrafficHorn;
+
+  Game(this.driver, this.tukColor, {double startTime = 120, this.open = false}) {
+    time = startTime + driver.extraTime * 2;
+    _initRoute();
+    _spawnProps();
+    for (int i = 0; i < 14; i++) {
+      _spawnCar(initial: true);
+    }
+    target = _newSpot(pickup: true, from: mapPos, minD: 1.0, maxD: 3.0);
+    _refreshTarget();
+    _updateGuide();
+  }
+
+  double get maxSpeed => baseMax * driver.topSpeed;
+  double get playerZ => pos + playerOffsetZ;
+  double get kmh => speed.abs() / baseMax * 120;
+  bool get reversing => speed < -60;
+
+  void addTime(double s) {
+    time += s;
+  }
+
+  String _pick(List<String> l) => l[rnd.nextInt(l.length)];
+
+  void _speakLater(double delay, String text, bool driverSpeaks, bool female) {
+    _lines.add(_Line(delay, text, driverSpeaks, female));
+  }
+
+  /// 0 = نهار .. 0.8 = ليل (دورة كل 150 ثانية)
+  double get night => 0.8 * (0.5 - 0.5 * cos(2 * pi * clock / 150));
+
+  void _say(String m, double sec) {
+    message = m;
+    messageTimer = sec;
+  }
+
+  // ------------------------------------------------------------ الخريطة
+  Piece _makePiece(double z0, int node, int heading, int side) {
+    final nh = (heading + side + 4) % 4;
+    final e = map.edges[map.adj[node][nh]];
+    return Piece(
+      z0: z0,
+      z1: z0 + e.len,
+      edge: e,
+      forward: e.a == node,
+      heading: nh,
+      cornerSide: side,
+    );
+  }
+
+  void _initRoute() {
+    final node = CityMap.nodeId(2, 5);
+    int heading = 0;
+    if (map.adj[node][heading] < 0) {
+      for (int d = 0; d < 4; d++) {
+        if (map.adj[node][d] >= 0) {
+          heading = d;
+          break;
+        }
+      }
+    }
+    route.add(_makePiece(0, node, heading, 0));
+    _extendRoute();
+  }
+
+  List<int> _availSides(int node, int heading) {
+    final out = <int>[];
+    for (final s in const [0, -1, 1]) {
+      if (map.adj[node][(heading + s + 4) % 4] >= 0) out.add(s);
+    }
+    return out;
+  }
+
+  /// أقصر طريق للشارع الهدف: بيرجع أول لفة (-1 / 0 / 1)
+  int? _bfsSide(int node, int heading, int targetEdge) {
+    final seen = <int>{};
+    final queue = <List<int>>[];
+    for (final s in const [0, -1, 1]) {
+      final eid = map.adj[node][(heading + s + 4) % 4];
+      if (eid < 0) continue;
+      if (eid == targetEdge) return s;
+      final e = map.edges[eid];
+      final nh = (heading + s + 4) % 4;
+      final nn = map.other(e, node);
+      if (seen.add(nn * 4 + nh)) queue.add([nn, nh, s]);
+    }
+    int i = 0;
+    while (i < queue.length) {
+      final q = queue[i++];
+      for (final s in const [0, -1, 1]) {
+        final nh = (q[1] + s + 4) % 4;
+        final eid = map.adj[q[0]][nh];
+        if (eid < 0) continue;
+        if (eid == targetEdge) return q[2];
+        final nn = map.other(map.edges[eid], q[0]);
+        if (seen.add(nn * 4 + nh)) queue.add([nn, nh, q[2]]);
+      }
+    }
+    return null;
+  }
+
+  void _extendRoute() {
+    while (route.last.z1 < pos + (drawDist + 90) * segLen) {
+      final last = route.last;
+      final node = last.endNode;
+      final heading = last.heading;
+      final avail = _availSides(node, heading);
+      int side;
+      if (avail.contains(0)) {
+        side = 0;
+      } else {
+        final t = target;
+        int? rec;
+        if (t != null) rec = _bfsSide(node, heading, t.edgeId);
+        side = (rec != null && avail.contains(rec)) ? rec : avail[rnd.nextInt(avail.length)];
+      }
+      junctions.add(Junction(last.z1, node, heading, avail, side));
+      route.add(_makePiece(last.z1, node, heading, side));
+    }
+    if (route.length > 2) route.removeWhere((p) => p.z1 < pos - 7000);
+    junctions.removeWhere((j) => j.zJ < pos - 12000);
+  }
+
+  Piece pieceAtZ(double z) {
+    for (final p in route) {
+      if (z < p.z1) return p;
+    }
+    return route.last;
+  }
+
+  double _curveLocal(Piece p, int k) {
+    double c = 0;
+    final total = ((p.z1 - p.z0) / segLen).round();
+    if (p.cornerSide != 0 && k < cornerSegs) {
+      c += p.cornerSide * cornerCurve(k);
+    }
+    if (p.cornerSide == 0 || k >= cornerSegs) {
+      final e = min(k, total - k) / 12.0;
+      final taper = e < 0 ? 0.0 : (e > 1 ? 1.0 : e);
+      c += p.edge.amp * sin(p.edge.freq * k + p.edge.phase) * taper;
+    }
+    return c;
+  }
+
+  double curveSeg(int idx) {
+    final p = pieceAtZ(idx * segLen + 1.0);
+    return _curveLocal(p, idx - (p.z0 / segLen).round());
+  }
+
+  /// قوة الطرد المركزي (في اللفات بتبقى أضعف عشان متطيرش من الطريق)
+  double pushSeg(int idx) {
+    final p = pieceAtZ(idx * segLen + 1.0);
+    final k = idx - (p.z0 / segLen).round();
+    final c = _curveLocal(p, k);
+    if (p.cornerSide != 0 && k < cornerSegs) return c * 0.12;
+    return c;
+  }
+
+  District districtSeg(int idx) => pieceAtZ(idx * segLen + 1.0).edge.district;
+
+  /// الميه على اليمين (+1) أو الشمال (-1) في الكورنيش
+  int waterSideSeg(int idx) => _waterSide(pieceAtZ(idx * segLen + 1.0));
+
+  int _waterSide(Piece p) {
+    if (p.edge.district != District.corniche) return 0;
+    if (p.heading == 0) return 1;
+    if (p.heading == 2) return -1;
+    return 0;
+  }
+
+  /// انحراف مسار بديل (يمين/شمال/مستقيم) عن الطريق الأساسي بعد المفرق
+  List<List<double>> altOffsets(Junction j, int side, int count) {
+    final J = (j.zJ / segLen).round();
+    final rs = List<double>.filled(count, 0);
+    final re = List<double>.filled(count, 0);
+    double x = 0, dx = 0;
+    for (int k = 0; k < count; k++) {
+      rs[k] = x;
+      re[k] = x + dx;
+      x += dx;
+      final alt = side == 0 ? 0.0 : side * cornerCurve(k);
+      dx += alt - curveSeg(J + k);
+    }
+    return [rs, re];
+  }
+
+  // الموقع على الخريطة (للـ minimap)
+  Offset get mapPos {
+    final p = pieceAtZ(playerZ);
+    final u = ((playerZ - p.z0) / (p.z1 - p.z0)).clamp(0.0, 1.0).toDouble();
+    final a = Offset(CityMap.nodeCol(p.startNode).toDouble(), CityMap.nodeRow(p.startNode).toDouble());
+    final b = Offset(CityMap.nodeCol(p.endNode).toDouble(), CityMap.nodeRow(p.endNode).toDouble());
+    return Offset(a.dx + (b.dx - a.dx) * u, a.dy + (b.dy - a.dy) * u);
+  }
+
+  int get mapHeading => pieceAtZ(playerZ).heading;
+
+  Offset spotMapPos(Spot s) {
+    final e = map.edges[s.edgeId];
+    final a = Offset(CityMap.nodeCol(e.a).toDouble(), CityMap.nodeRow(e.a).toDouble());
+    final b = Offset(CityMap.nodeCol(e.b).toDouble(), CityMap.nodeRow(e.b).toDouble());
+    return Offset(a.dx + (b.dx - a.dx) * s.frac, a.dy + (b.dy - a.dy) * s.frac);
+  }
+
+  double _gridDist(Offset a, Offset b) => (a.dx - b.dx).abs() + (a.dy - b.dy).abs();
+
+  Spot _newSpot({required bool pickup, required Offset from, required double minD, required double maxD}) {
+    final cur = pieceAtZ(playerZ).edge.id;
+    final cands = <Edge>[];
+    for (final e in map.edges) {
+      if (e.id == cur) continue;
+      final m = Offset(
+        (CityMap.nodeCol(e.a) + CityMap.nodeCol(e.b)) / 2.0,
+        (CityMap.nodeRow(e.a) + CityMap.nodeRow(e.b)) / 2.0,
+      );
+      final d = _gridDist(from, m);
+      if (d >= minD && d <= maxD) cands.add(e);
+    }
+    final e = cands.isNotEmpty
+        ? cands[rnd.nextInt(cands.length)]
+        : map.edges[rnd.nextInt(map.edges.length)];
+    return Spot(
+      edgeId: e.id,
+      frac: 0.32 + rnd.nextDouble() * 0.36,
+      side: rnd.nextBool() ? 1.0 : -1.0,
+      pickup: pickup,
+      color: pickup ? const Color(0xFF00E676) : const Color(0xFFFF5252),
+      shirt: pickup ? _shirts[rnd.nextInt(_shirts.length)] : Colors.white,
+      female: pickup ? rnd.nextBool() : false,
+    );
+  }
+
+  void _refreshTarget() {
+    final t = target;
+    targetView = null;
+    if (t == null) return;
+    for (final p in route) {
+      if (p.edge.id != t.edgeId || p.z1 < playerZ - 1500) continue;
+      final z = p.z0 + (p.forward ? t.frac : 1 - t.frac) * (p.z1 - p.z0);
+      final sgn = p.forward ? 1.0 : -1.0;
+      targetView = SpotView(
+        z: z,
+        x: t.side * sgn * 0.66,
+        figX: t.side * sgn * 1.2,
+        pickup: t.pickup,
+        color: t.color,
+        shirt: t.shirt,
+      );
+      return;
+    }
+  }
+
+  void _updateGuide() {
+    guideSide = 0;
+    guideAhead = false;
+    guideDist = 0;
+    final t = target;
+    if (t == null) return;
+    final v = targetView;
+    if (v != null && v.z > playerZ - 300) {
+      guideAhead = true;
+      guideDist = max(0.0, (v.z - playerZ) / 100);
+      return;
+    }
+    Junction? nj;
+    for (final j in junctions) {
+      if (j.zJ > playerZ - 600) {
+        nj = j;
+        break;
+      }
+    }
+    if (nj == null) return;
+    guideDist = max(0.0, (nj.zJ - playerZ) / 100);
+    final s = _bfsSide(nj.node, nj.heading, t.edgeId);
+    guideSide = s ?? 0;
+  }
+
+  /// المفرق الجاي (لو في أقل من مسافة معينة) - بيستخدمه الـ HUD
+  Junction? get nextJunction {
+    for (final j in junctions) {
+      if (j.zJ > playerZ - 600) return j;
+    }
+    return null;
+  }
+
+  double get targetDistM {
+    final t = target;
+    if (t == null) return 0;
+    if (guideAhead) return guideDist;
+    return _gridDist(mapPos, spotMapPos(t)) * 400;
+  }
+
+  // ------------------------------------------------------------- المرور
+  bool _laneFree(double lane, double z, Car? self) {
+    for (final o in cars) {
+      if (identical(o, self)) continue;
+      if ((o.targetX - lane).abs() < 0.3 && (o.z - z).abs() < 3200) return false;
+    }
+    return true;
+  }
+
+  void _spawnCar({bool initial = false, double? minZ}) {
+    const lanes = [-0.66, 0.0, 0.66];
+    final z = initial
+        ? (minZ ?? playerZ + 4000) + rnd.nextDouble() * 26000
+        : playerZ + drawDist * segLen + 500 + rnd.nextDouble() * 6000;
+    final x = lanes[rnd.nextInt(3)];
+    if (!_laneFree(x, z, null)) return;
+    final r = rnd.nextDouble();
+    int kind;
+    if (r < 0.28) {
+      kind = 0;
+    } else if (r < 0.46) {
+      kind = 4;
+    } else if (r < 0.68) {
+      kind = 1;
+    } else if (r < 0.80) {
+      kind = 2;
+    } else if (r < 0.92) {
+      kind = 3;
+    } else {
+      kind = 5;
+    }
+    Color color;
+    switch (kind) {
+      case 0:
+        color = _sedanColors[rnd.nextInt(_sedanColors.length)];
+        break;
+      case 1:
+        color = rnd.nextInt(5) == 0 ? const Color(0xFFE6DFC4) : const Color(0xFFF2F2F2);
+        break;
+      case 2:
+        color = _busColors[rnd.nextInt(_busColors.length)];
+        break;
+      case 3:
+        color = _pickupColors[rnd.nextInt(_pickupColors.length)];
+        break;
+      case 4:
+        color = const Color(0xFFF5F5F5);
+        break;
+      default:
+        color = tukColors[rnd.nextInt(tukColors.length)].color;
+    }
+    final sp = _kindMinSp[kind] + rnd.nextDouble() * (_kindMaxSp[kind] - _kindMinSp[kind]);
+    cars.add(Car(
+      z: z,
+      x: x,
+      speed: baseMax * sp,
+      kind: kind,
+      color: color,
+      driverIdx: rnd.nextInt(drivers.length),
+      laneTimer: 2 + rnd.nextDouble() * 5,
+    ));
+  }
+
+  void _moveCar(Car c, {double? away}) {
+    const lanes = [-0.66, 0.0, 0.66];
+    final options = <double>[];
+    for (final l in lanes) {
+      final d = (l - c.targetX).abs();
+      if (d < 0.1 || d > 0.7) continue; // حارة جنبها بس
+      if (_laneFree(l, c.z, c)) options.add(l);
+    }
+    if (options.isEmpty) return;
+    if (away != null) {
+      options.sort((a, b) => (b - away).abs().compareTo((a - away).abs()));
+      c.targetX = options.first;
+    } else {
+      c.targetX = options[rnd.nextInt(options.length)];
+    }
+  }
+
+  /// الكلاكس / السرينة بتخلي العربيات اللي قدامك تفتح
+  void _pushAway(double range) {
+    final pz = playerZ;
+    for (final c in cars) {
+      final dz = c.z - pz;
+      if (dz > 0 && dz < range && (c.targetX - playerX).abs() < 0.45) {
+        _moveCar(c, away: playerX);
+      }
+    }
+  }
+
+  // --------------------------------------------------------------- الدنيا
+  bool _blockedByJunction(double z, double side) {
+    for (final j in junctions) {
+      if (z < j.zJ - 600 || z > j.zJ + 7000) continue;
+      for (final a in j.alts) {
+        if (a == 0) {
+          if (side == -j.plannedSide.toDouble()) return true;
+        } else if (a.toDouble() == side) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  Prop? _makeProp(double z, double side, Piece p) {
+    final d = p.edge.district;
+    final water = _waterSide(p);
+    final seed = rnd.nextInt(1000);
+    final base = _palette[rnd.nextInt(_palette.length)];
+    if (water != 0 && side == water.toDouble()) {
+      // ناحية النيل: أعمدة إنارة بس
+      if (rnd.nextDouble() < 0.4) {
+        return Prop(z: z, x: side * 1.33, w: 0.12, h: 1.1, kind: PropKind.lamp, color: base, color2: base, seed: seed);
+      }
+      return null;
+    }
+    final r = rnd.nextDouble();
+    PropKind kind = PropKind.building;
+    switch (d) {
+      case District.downtown:
+        kind = r < 0.72 ? PropKind.building : (r < 0.86 ? PropKind.lamp : (r < 0.93 ? PropKind.palm : PropKind.tree));
+        break;
+      case District.market:
+        kind = r < 0.36 ? PropKind.stall : (r < 0.72 ? PropKind.building : (r < 0.82 ? PropKind.lamp : (r < 0.92 ? PropKind.palm : PropKind.tree)));
+        break;
+      case District.old:
+        kind = r < 0.42 ? PropKind.building : (r < 0.56 ? PropKind.minaret : (r < 0.78 ? PropKind.house : (r < 0.92 ? PropKind.palm : PropKind.lamp)));
+        break;
+      case District.corniche:
+        kind = r < 0.42 ? PropKind.palm : (r < 0.70 ? PropKind.lamp : (r < 0.90 ? PropKind.building : PropKind.tree));
+        break;
+      case District.suburb:
+        kind = r < 0.40 ? PropKind.house : (r < 0.65 ? PropKind.palm : (r < 0.90 ? PropKind.tree : (r < 0.95 ? PropKind.building : PropKind.stall)));
+        break;
+    }
+    switch (kind) {
+      case PropKind.building:
+        {
+        double hMin = 2.0, hVar = 2.0, wMin = 1.0, wVar = 0.8;
+        if (d == District.downtown) {
+          hMin = 3.0;
+          hVar = 3.6;
+          wMin = 1.2;
+          wVar = 0.9;
+        } else if (d == District.market) {
+          hMin = 1.6;
+          hVar = 1.6;
+        } else if (d == District.suburb) {
+          hMin = 1.2;
+          hVar = 1.0;
+        }
+        final w = wMin + rnd.nextDouble() * wVar;
+        return Prop(
+          z: z,
+          x: side * (1.75 + w / 2 + rnd.nextDouble() * 0.4),
+          w: w,
+          h: hMin + rnd.nextDouble() * hVar,
+          kind: kind,
+          color: base,
+          color2: const Color(0xFF6D4C41),
+          seed: seed,
+        );
+        }
+      case PropKind.palm:
+        return Prop(z: z, x: side * (1.6 + rnd.nextDouble() * 0.7), w: 0.6, h: 1.5 + rnd.nextDouble() * 0.6, kind: kind, color: base, color2: base, seed: seed);
+      case PropKind.tree:
+        return Prop(z: z, x: side * (1.7 + rnd.nextDouble() * 0.8), w: 0.55, h: 0.75, kind: kind, color: base, color2: base, seed: seed);
+      case PropKind.stall:
+        return Prop(z: z, x: side * (1.75 + rnd.nextDouble() * 0.3), w: 0.7, h: 0.5, kind: kind, color: base, color2: _shirts[seed % _shirts.length], seed: seed);
+      case PropKind.minaret:
+        return Prop(z: z, x: side * (2.2 + rnd.nextDouble() * 0.6), w: 0.38, h: 3.8 + rnd.nextDouble() * 1.4, kind: kind, color: const Color(0xFFE8DCC0), color2: const Color(0xFF2E7D32), seed: seed);
+      case PropKind.lamp:
+        return Prop(z: z, x: side * 1.33, w: 0.12, h: 1.1, kind: kind, color: base, color2: base, seed: seed);
+      case PropKind.house:
+        {
+          final w = 0.9 + rnd.nextDouble() * 0.5;
+          return Prop(z: z, x: side * (1.75 + w / 2 + rnd.nextDouble() * 0.5), w: w, h: 0.8 + rnd.nextDouble() * 0.5, kind: kind, color: base, color2: const Color(0xFF6D4C41), seed: seed);
+        }
+    }
+    // ignore: dead_code
+    return null;
+  }
+
+  void _spawnProps() {
+    final limit = pos + (drawDist + 15) * segLen;
+    while (nextPropZ < limit) {
+      final p = pieceAtZ(nextPropZ);
+      final d = p.edge.district;
+      final density = d == District.downtown ? 0.95 : (d == District.suburb ? 0.65 : 0.85);
+      for (final side in const [-1.0, 1.0]) {
+        if (rnd.nextDouble() > density) continue;
+        final z = nextPropZ + rnd.nextDouble() * 300;
+        if (_blockedByJunction(z, side)) continue;
+        final prop = _makeProp(z, side, p);
+        if (prop != null) props.add(prop);
+      }
+      final gap = d == District.downtown ? 650.0 : (d == District.suburb ? 1100.0 : 850.0);
+      nextPropZ += gap + rnd.nextDouble() * 450;
+    }
+    props.removeWhere((pr) => pr.z < pos - 6000);
+  }
+
+  // ---------------------------------------------------------------- اللفّ
+  void _junctionLogic(double dt) {
+    final pz = playerZ;
+    lean += ((steer * 0.8 + playerX * 0.5) - lean) * min(1.0, dt * 6);
+    if (speed <= 0) return;
+    for (final j in List<Junction>.from(junctions)) {
+      if (pz < j.zJ - 500) break;
+      if (pz > j.zJ + 2600) continue;
+      int want = 0;
+      if (lean < -0.40) {
+        want = -1;
+      } else if (lean > 0.40) {
+        want = 1;
+      }
+      if (want != 0 && want != j.plannedSide && j.alts.contains(want)) {
+        _commit(j, want);
+        break;
+      }
+    }
+  }
+
+  void _commit(Junction j, int side) {
+    // مكان التوكتوك بالنسبة للطريق الجديد
+    final k0 = ((playerZ - j.zJ) / segLen).floor();
+    double rel = 0;
+    if (k0 > 0) {
+      final off = altOffsets(j, side, k0 + 2);
+      final u = ((playerZ - j.zJ) / segLen - k0).clamp(0.0, 1.0).toDouble();
+      rel = off[0][k0] + (off[1][k0] - off[0][k0]) * u;
+    }
+    // نبني الطريق الجديد من المفرق
+    route.removeWhere((p) => p.z0 >= j.zJ - 1);
+    junctions.removeWhere((x) => x.zJ > j.zJ + 1);
+    j.plannedSide = side;
+    route.add(_makePiece(j.zJ, j.node, j.heading, side));
+    cars.removeWhere((c) => c.z > j.zJ);
+    props.removeWhere((p) => p.z > j.zJ);
+    nextPropZ = j.zJ;
+    playerX -= rel / roadW;
+    playerX = playerX.clamp(-1.5, 1.5).toDouble();
+    _extendRoute();
+    _spawnProps();
+    for (int i = 0; i < 10; i++) {
+      _spawnCar(initial: true, minZ: max(j.zJ + 3000, playerZ + 3000));
+    }
+    onTurn?.call();
+    _refreshTarget();
+    _updateGuide();
+  }
+
+  // ---------------------------------------------------------------- تحديث
+  void update(
+    double dt, {
+    required bool left,
+    required bool right,
+    required bool gas,
+    required bool brake,
+    required bool horn,
+    required bool siren,
+    required bool reverse,
+    required bool clutch,
+  }) {
+    if (dt <= 0) return;
+    dt = min(dt, 0.05);
+    clock += dt;
+    if (over) return;
+
+    if (messageTimer > 0) {
+      messageTimer -= dt;
+      if (messageTimer <= 0) message = null;
+    }
+    if (invuln > 0) invuln -= dt;
+    if (shake > 0) shake = max(0.0, shake - dt);
+    if (nearCd > 0) nearCd -= dt;
+
+    if (speechTimer > 0) {
+      speechTimer -= dt;
+      if (speechTimer <= 0) speechText = null;
+    }
+    for (final l in List<_Line>.from(_lines)) {
+      l.delay -= dt;
+      if (l.delay <= 0) {
+        _lines.remove(l);
+        speechText = l.text;
+        speechDriver = l.driver;
+        speechTimer = 2.8;
+        onSpeak?.call(l.text, l.driver, l.female);
+      }
+    }
+
+    if (!open) {
+      time -= dt;
+      if (time <= 0) {
+        time = 0;
+        over = true;
+        return;
+      }
+    }
+    if (hasPassenger) tipTime -= dt;
+
+    final maxSp = maxSpeed;
+    final sp = (speed.abs() / maxSp).clamp(0.0, 1.0).toDouble();
+    final prevZ = playerZ;
+    final seg = (playerZ / segLen).floor();
+
+    // التوجيه
+    final dir = (left ? -1.0 : 0.0) + (right ? 1.0 : 0.0);
+    steer += (dir - steer) * min(1.0, dt * 10);
+    final dx = dt * 2.2 * sp;
+    playerX += steer * dx * driver.handling;
+    playerX -= dx * sp * pushSeg(seg) * 0.4;
+    skyShift += curveSeg(seg) * (speed / maxSp) * dt * 260;
+
+    // السرعة (بنزين / فرامل / دبرياج / رجوع)
+    final revMax = maxSp * 0.28;
+    final acc = maxSp / (4.0 / driver.accel);
+    if (brake) {
+      speed = speed > 0 ? max(0.0, speed - maxSp * 0.9 * dt) : min(0.0, speed + maxSp * 0.9 * dt);
+    } else if (clutch) {
+      // دبرياج: مفيش تسارع والعربية بتهدّى بالراحة
+      speed = speed > 0 ? max(0.0, speed - maxSp / 3.2 * dt) : min(0.0, speed + maxSp / 3.2 * dt);
+    } else if (gas) {
+      speed += (reverse ? -0.6 : 1.0) * acc * dt;
+    } else {
+      speed = speed > 0 ? max(0.0, speed - maxSp / 6.0 * dt) : min(0.0, speed + maxSp / 6.0 * dt);
+    }
+    // برة الطريق
+    if (playerX < -1.05 || playerX > 1.05) {
+      if (speed > maxSp * 0.3) speed -= maxSp * 0.6 * dt;
+      shake = max(shake, 0.08);
+    }
+    playerX = playerX.clamp(-1.5, 1.5).toDouble();
+    speed = speed.clamp(-revMax, maxSp).toDouble();
+    pos += speed * dt;
+    final minPos = route.first.z0 - playerOffsetZ + 600;
+    if (pos < minPos) {
+      pos = minPos;
+      if (speed < 0) speed = 0;
+    }
+    final aSp = (speed.abs() / maxSp).clamp(0.0, 1.0).toDouble();
+    final targetRpm = clutch ? (gas ? 0.95 : 0.22) : (0.18 + 0.7 * aSp + (gas ? 0.12 : 0.0));
+    rpm += (targetRpm - rpm) * min(1.0, dt * 7);
+    rpm = rpm.clamp(0.0, 1.0).toDouble();
+
+    _extendRoute();
+    _junctionLogic(dt);
+    _spawnProps();
+
+    // كلاكس وسرينة
+    hornCd -= dt;
+    sirenCd -= dt;
+    if (horn && hornCd <= 0) {
+      hornCd = 0.5;
+      onHorn?.call();
+      _pushAway(9000);
+    }
+    if (siren && sirenCd <= 0) {
+      sirenCd = 0.25;
+      _pushAway(15000);
+    }
+
+    // العربيات
+    for (final c in cars) {
+      c.z += c.speed * dt;
+      if (c.weaves) {
+        c.laneTimer -= dt;
+        if (c.laneTimer <= 0) {
+          c.laneTimer = 3 + rnd.nextDouble() * 5;
+          _moveCar(c);
+        }
+      }
+      final dxl = c.targetX - c.x;
+      if (dxl.abs() > 0.002) {
+        c.x += dxl.sign * min(dxl.abs(), dt * 0.55);
+      }
+    }
+    cars.removeWhere((c) => c.z < pos - 4000);
+    if (cars.length < 14) _spawnCar();
+
+    // تصادم + قفلة
+    final pz = playerZ;
+    for (final c in cars) {
+      final dz = c.z - pz;
+      final lim = c.width / 2 + 0.2;
+      if (!c.passed && dz < 0) {
+        c.passed = true;
+        final gap = (c.x - playerX).abs() - lim;
+        if (gap > 0 && gap < 0.16 && speed > maxSp * 0.5 && nearCd <= 0) {
+          nearCd = 0.8;
+          nearMisses++;
+          if (!open) time += 1.0;
+          _say(open ? 'قفلة!' : 'قفلة! +1 ثانية', 1.0);
+          onNearMiss?.call();
+        }
+      }
+      if (invuln <= 0 && dz.abs() < 500 && (c.x - playerX).abs() < lim) {
+        speed = min(speed, c.speed * 0.6);
+        invuln = 1.2;
+        shake = 0.5;
+        if (!open) time = max(0.5, time - 2);
+        playerX += (playerX >= c.x ? 1 : -1) * 0.3;
+        c.z += 1200;
+        _say(open ? 'اصطدام!' : 'اصطدام! -2 ثانية', 1.2);
+        onCrash?.call();
+        break;
+      }
+    }
+
+    // العربيات بتزمّر أحياناً
+    trafficHornCd -= dt;
+    if (trafficHornCd <= 0) {
+      trafficHornCd = 2.5 + rnd.nextDouble() * 5;
+      final nearCars = cars.where((c) => c.z > pz && c.z - pz < 9000).toList();
+      if (nearCars.isNotEmpty) {
+        onTrafficHorn?.call(nearCars[rnd.nextInt(nearCars.length)].kind);
+      }
+    }
+
+    // الزبون / الوجهة
+    _refreshTarget();
+    final t = target;
+    final v = targetView;
+    if (t != null && v != null) {
+      final crossed = prevZ < v.z && pz >= v.z;
+      final nearT = (pz - v.z).abs() < 350;
+      final lat = (playerX - v.x).abs();
+      if ((crossed || nearT) && lat < 0.5) {
+        _arrive(t);
+      } else if (pz > v.z + 700 && !t.missed) {
+        _missTarget(t);
+      }
+    }
+
+    guideCd -= dt;
+    if (guideCd <= 0) {
+      guideCd = 0.25;
+      _updateGuide();
+    }
+  }
+
+  void _arrive(Spot t) {
+    if (t.pickup) {
+      hasPassenger = true;
+      final dropSpot = _newSpot(pickup: false, from: spotMapPos(t), minD: 2.2, maxD: 5.5);
+      tripGrid = _gridDist(spotMapPos(t), spotMapPos(dropSpot));
+      tripDist = tripGrid * 400; // متر
+      tipTime = (tripGrid * 40000) / (maxSpeed * 0.75);
+      target = dropSpot;
+      paxFemale = t.female;
+      _say('ركب الزبون! وصّله للعلامة الحمرا', 2.2);
+      onPickup?.call();
+      _speakLater(0.15, _pick(_driverBoard), true, driver.female);
+      _speakLater(2.4, _pick(_driverTrip), true, driver.female);
+    } else {
+      final fare = (20 + tripDist * 0.04).round();
+      final tip = (max(0.0, tipTime) * 3 * driver.tips).round();
+      money += fare + tip;
+      trips++;
+      if (!open) time += 12 + tripGrid * 5 + driver.extraTime;
+      hasPassenger = false;
+      _say(tip > 0 ? '+${fare + tip} جنيه (بقشيش $tip)' : '+$fare جنيه', 2.2);
+      target = _newSpot(pickup: true, from: mapPos, minD: 1.0, maxD: 3.5);
+      onScore?.call();
+      _speakLater(0.1, _pick(_paxThanks), false, paxFemale);
+      _speakLater(3.0, _pick(_driverBye), true, driver.female);
+    }
+    _refreshTarget();
+    _updateGuide();
+  }
+
+  void _missTarget(Spot t) {
+    t.missed = true;
+    if (t.pickup) {
+      _say('فاتك الزبون! لف وارجعله', 2.0);
+    } else {
+      if (!open) time = max(0.5, time - 2);
+      _say(open ? 'فاتك المكان! لف وارجع' : 'فاتك المكان! -2 ثانية.. لف وارجع', 2.0);
+    }
+  }
+}
