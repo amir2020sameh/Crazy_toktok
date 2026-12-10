@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -20,6 +23,12 @@ jobs:
         with:
           channel: stable
           cache: true
+
+      # رقم البناء بيزيد كل مرة (بيتحسب بالدقايق) - اللعبة بتقارنه عشان تعرف في تحديث
+      - name: Build id
+        run: |
+          echo "BUILD_ID=$(( $(date +%s) / 60 ))" >> $GITHUB_ENV
+          echo "BUILD_DATE=$(date +%Y-%m-%d)" >> $GITHUB_ENV
 
       # مجلد android بيتولد تلقائي لو مش موجود في الريبو
       - name: Generate Android project
@@ -39,26 +48,35 @@ jobs:
       - name: Set app name
         run: sed -i 's/android:label="[^"]*"/android:label="كريزي توكتوك"/' android/app/src/main/AndroidManifest.xml
 
-      # عشان كلام السواق والراكب (Text-to-Speech) يشتغل على أندرويد 11+
-      - name: Allow text-to-speech service
+      # صلاحيات + مثبّت التحديثات + كلام السواق (TTS)
+      - name: Patch Android project
+        run: python3 tools/patch_android.py
+
+      # مفتاح توقيع ثابت: عشان التحديث يتثبت فوق النسخة القديمة من غير ما تمسحها
+      - name: Use fixed signing key
         run: |
-          python3 - <<'PY'
-          p = 'android/app/src/main/AndroidManifest.xml'
-          s = open(p, encoding='utf-8').read()
-          tts = '<intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>'
-          if '</queries>' in s:
-              s = s.replace('</queries>', tts + '</queries>', 1)
-          else:
-              s = s.replace('</manifest>', '<queries>' + tts + '</queries></manifest>', 1)
-          open(p, 'w', encoding='utf-8').write(s)
-          PY
+          mkdir -p ~/.android
+          cp signing/debug.keystore ~/.android/debug.keystore
 
       - run: flutter pub get
 
-      - run: flutter build apk --release
+      - run: >
+          flutter build apk --release
+          --build-number=${{ env.BUILD_ID }}
+          --build-name=4.0.${{ github.run_number }}
+          --dart-define=BUILD_NUMBER=${{ env.BUILD_ID }}
+          --dart-define=BUILD_DATE=${{ env.BUILD_DATE }}
+          --dart-define=GITHUB_REPO=${{ github.repository }}
+
+      - name: Publish release (زرار التحديث جوه اللعبة بيقرا منه)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk tuktuk-game.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest tuktuk-game.apk --title "Crazy Tuktuk build ${{ env.BUILD_DATE }}" --notes "build=${{ env.BUILD_ID }}" --target "${{ github.sha }}" --latest
 
       - uses: actions/upload-artifact@v4
         with:
           name: tuktuk-game-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
-
+          path: tuktuk-game.apk
