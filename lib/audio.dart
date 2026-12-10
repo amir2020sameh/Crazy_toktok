@@ -271,4 +271,3 @@ class Sfx {
     _applyMusic();
   }
 }
-
